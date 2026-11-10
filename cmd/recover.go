@@ -1,16 +1,15 @@
 package cmd
 
 import (
-	"database/sql"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"binlog-explorer/sqlgen"
+	"binlog-explorer/store"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/spf13/cobra"
-	"binlog-explorer/store"
 )
 
 var recoverCmd = &cobra.Command{
@@ -40,9 +39,9 @@ func init() {
 	recoverCmd.Flags().StringVar(&flagRecoverSchema, "schema", "", "Filter schema tertentu (opsional)")
 	recoverCmd.Flags().BoolVar(&flagRecoverExecute, "execute", false, "Langsung execute ke DB tanpa buat file")
 	recoverCmd.MarkFlagRequired("from")
+	operationFlags(recoverCmd)
 	rootCmd.AddCommand(recoverCmd)
 }
-
 
 // skipEntry menyimpan detail event yang diskip.
 type skipEntry struct {
@@ -75,13 +74,14 @@ func runRecover(cmd *cobra.Command, args []string) error {
 	defer st.Close()
 
 	f := store.Filter{
-		Schema: flagRecoverSchema,
-		From:   from,
-		To:     to,
-		Limit:  0,
+		SourceID: flagSourceID,
+		Schema:   flagRecoverSchema,
+		From:     from,
+		To:       to,
+		Limit:    0,
 	}
 
-	events, err := st.QueryEvents(f)
+	events, err := st.QueryOperationEvents(f, false)
 	if err != nil {
 		return err
 	}
@@ -91,6 +91,10 @@ func runRecover(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	if hasTransactions(events) || flagRecoverExecute {
+		return runTransactionRecover(cmd, st, events)
+	}
+	fmt.Println("Legacy preview: source transaction membership unavailable; SQL is not a transaction export.")
 	// Hitung per tabel
 	tableCount := map[string]map[string]int{}
 	for _, e := range events {
@@ -161,116 +165,7 @@ func runRecover(cmd *cobra.Command, args []string) error {
 }
 
 func executeRecover(entries []sqlEntry, skipCount, totalEvents int) error {
-	fmt.Printf("%sConnecting to DB...%s\n", dim, reset)
-
-	db, err := sql.Open("mysql", getDSN())
-	if err != nil {
-		return fmt.Errorf("open mysql: %w", err)
-	}
-	defer db.Close()
-
-	if err := db.Ping(); err != nil {
-		return fmt.Errorf("ping mysql: %w", err)
-	}
-
-	// Setup session: charset, collation, strict mode, FK checks
-	for _, stmt := range []string{
-		"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
-		"SET foreign_key_checks = 0",
-		"SET sql_mode = ''",
-		"SET time_zone = '+00:00'",
-	} {
-		if _, err := db.Exec(stmt); err != nil {
-			fmt.Printf("%s⚠ %s: %v%s\n", fgYellow, stmt, err, reset)
-		}
-	}
-	defer db.Exec("SET foreign_key_checks = 1")
-
-	// Debug: tampilkan DB yang dipakai
-	var currentDB string
-	db.QueryRow("SELECT DATABASE()").Scan(&currentDB)
-	fmt.Printf("%sConnected to: %s%s%s\n\n", dim, fgGreen, currentDB, reset)
-
-	fmt.Printf("%sExecuting %d statements...%s\n\n", bold, len(entries), reset)
-
-	okCount := 0
-	failCount := 0
-	skipCount2 := 0
-	var skipLog []skipEntry
-	start := time.Now()
-
-	for i, entry := range entries {
-		res, err := db.Exec(entry.sqlStr)
-		if err != nil {
-			if isDupErr(err) {
-				skipCount2++
-				skipLog = append(skipLog, skipEntry{
-					eventID: entry.event.ID,
-					action:  entry.event.Action,
-					schema:  entry.event.SchemaName,
-					table:   entry.event.TableName,
-					reason:  "duplicate",
-					sqlStr:  entry.sqlStr,
-				})
-			} else {
-				fmt.Printf("\n  %sFAIL%s event %d [%s] %s.%s: %v\n",
-					fgRed, reset,
-					entry.event.ID, entry.event.Action,
-					entry.event.SchemaName, entry.event.TableName, err,
-				)
-				failCount++
-			}
-		} else {
-			rows, _ := res.RowsAffected()
-			if rows == 0 {
-				skipCount2++
-				skipLog = append(skipLog, skipEntry{
-					eventID: entry.event.ID,
-					action:  entry.event.Action,
-					schema:  entry.event.SchemaName,
-					table:   entry.event.TableName,
-					reason:  "no_rows_affected",
-					sqlStr:  entry.sqlStr,
-				})
-			} else {
-				okCount++
-			}
-		}
-		if (i+1)%200 == 0 || i+1 == len(entries) {
-			pct := float64(i+1) / float64(len(entries)) * 100
-			fmt.Printf("\r  Progress: %s%d/%d (%.0f%%)%s  ok:%d skip:%d fail:%d   ",
-				fgCyan, i+1, len(entries), pct, reset, okCount, skipCount2, failCount,
-			)
-		}
-	}
-
-	fmt.Println()
-	elapsed := time.Since(start)
-
-	// Tulis skip log jika ada
-	var skipLogPath string
-	if len(skipLog) > 0 {
-		skipLogPath = writeCmdSkipLog(skipLog)
-	}
-
-	fmt.Println()
-	fmt.Println(separator())
-	fmt.Printf("%sRecover complete%s\n\n", bold, reset)
-	fmt.Printf("  %-20s %s%d%s\n", "Success", fgGreen, okCount, reset)
-	if failCount > 0 {
-		fmt.Printf("  %-20s %s%d%s\n", "Failed", fgRed, failCount, reset)
-	}
-	totalSkip := skipCount + skipCount2
-	if totalSkip > 0 {
-		fmt.Printf("  %-20s %s%d%s\n", "Skipped", fgYellow, totalSkip, reset)
-	}
-	if skipLogPath != "" {
-		fmt.Printf("  %-20s %s%s%s\n", "Skip log", fgCyan, skipLogPath, reset)
-	}
-	fmt.Printf("  %-20s %.2fs\n\n", "Elapsed", elapsed.Seconds())
-	fmt.Println(separator())
-
-	return nil
+	return fmt.Errorf("source transaction membership is required for execute; rescan into a new --index")
 }
 
 func saveRecoverFile(entries []sqlEntry, skipCount, totalEvents int, from time.Time) error {
@@ -287,7 +182,6 @@ func saveRecoverFile(entries []sqlEntry, skipCount, totalEvents int, from time.T
 	fmt.Fprintf(out, "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;\n")
 	fmt.Fprintf(out, "SET sql_mode = '';\n")
 	fmt.Fprintf(out, "SET time_zone = '+00:00';\n")
-	fmt.Fprintf(out, "SET FOREIGN_KEY_CHECKS=0;\n\n")
 
 	for _, entry := range entries {
 		fmt.Fprintf(out, "-- [%s] %s | event:%d\n",
@@ -298,14 +192,10 @@ func saveRecoverFile(entries []sqlEntry, skipCount, totalEvents int, from time.T
 		fmt.Fprintf(out, "%s;\n\n", entry.sqlStr)
 	}
 
-	fmt.Fprintf(out, "SET FOREIGN_KEY_CHECKS=1;\n")
-
 	fmt.Printf("%sSaved to %s%s%s\n", fgGreen, bold, flagRecoverOutput, reset)
 	fmt.Printf("Execute: %smysql -u root -p dbname < %s%s\n", fgCyan, flagRecoverOutput, reset)
 	return nil
 }
-
-
 
 func writeCmdSkipLog(entries []skipEntry) string {
 	path := fmt.Sprintf("recover_skip_%s.log", time.Now().Format("20060102_150405"))
@@ -350,7 +240,9 @@ func writeCmdSkipLog(entries []skipEntry) string {
 }
 
 func isDupErr(err error) bool {
-	if err == nil { return false }
+	if err == nil {
+		return false
+	}
 	s := err.Error()
 	return strings.Contains(s, "1062") || strings.Contains(s, "Duplicate entry")
 }
@@ -358,81 +250,5 @@ func isDupErr(err error) bool {
 // ── Generate SQL (replay maju, bukan revert) ─────────────────────────────────
 
 func generateRecoverSQL(e store.Event) (string, error) {
-	resolvedSchema := cfg.SchemaMapping[e.SchemaName]
-	if resolvedSchema == "" {
-		resolvedSchema = e.SchemaName
-	}
-
-	schema := fmt.Sprintf("`%s`.`%s`", resolvedSchema, e.TableName)
-
-	switch e.Action {
-	case "INSERT":
-		m := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.AfterJSON), &m); err != nil {
-			return "", err
-		}
-		return buildInsertIgnore(schema, m), nil
-
-	case "UPDATE":
-		before := map[string]interface{}{}
-		after := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.BeforeJSON), &before); err != nil {
-			return "", err
-		}
-		if err := json.Unmarshal([]byte(e.AfterJSON), &after); err != nil {
-			return "", err
-		}
-		return buildUpdateForward(schema, after, before), nil
-
-	case "DELETE":
-		m := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.BeforeJSON), &m); err != nil {
-			return "", err
-		}
-		return buildDeleteForward(schema, m), nil
-
-	default:
-		return "", fmt.Errorf("unknown action: %s", e.Action)
-	}
-}
-
-func buildInsertIgnore(table string, m map[string]interface{}) string {
-	cols := []string{}
-	vals := []string{}
-	for k, v := range m {
-		cols = append(cols, fmt.Sprintf("`%s`", k))
-		vals = append(vals, sqlValue(v))
-	}
-	return fmt.Sprintf("INSERT IGNORE INTO %s (%s) VALUES (%s)",
-		table,
-		strings.Join(cols, ", "),
-		strings.Join(vals, ", "),
-	)
-}
-
-func buildUpdateForward(table string, after, before map[string]interface{}) string {
-	sets := []string{}
-	wheres := []string{}
-	for k, av := range after {
-		sets = append(sets, fmt.Sprintf("`%s` = %s", k, sqlValue(av)))
-	}
-	for k, bv := range before {
-		wheres = append(wheres, fmt.Sprintf("`%s` = %s", k, sqlValue(bv)))
-	}
-	return fmt.Sprintf("UPDATE %s SET %s WHERE %s LIMIT 1",
-		table,
-		strings.Join(sets, ", "),
-		strings.Join(wheres, " AND "),
-	)
-}
-
-func buildDeleteForward(table string, m map[string]interface{}) string {
-	wheres := []string{}
-	for k, v := range m {
-		wheres = append(wheres, fmt.Sprintf("`%s` = %s", k, sqlValue(v)))
-	}
-	return fmt.Sprintf("DELETE FROM %s WHERE %s LIMIT 1",
-		table,
-		strings.Join(wheres, " AND "),
-	)
+	return sqlgen.Recover(e, cfg.SchemaMapping)
 }

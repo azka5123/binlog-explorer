@@ -1,6 +1,6 @@
 /binlog-explorer
-/binlog.db
+/binlog.db*
 /binlog.zip
 /recovery.sql
 /binlog/
-/test
+config.yaml

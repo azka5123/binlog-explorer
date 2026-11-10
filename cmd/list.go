@@ -1,13 +1,14 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/spf13/cobra"
+	"binlog-explorer/metadata"
+	"binlog-explorer/rowdata"
 	"binlog-explorer/store"
+	"github.com/spf13/cobra"
 )
 
 var listCmd = &cobra.Command{
@@ -17,12 +18,17 @@ var listCmd = &cobra.Command{
 }
 
 var (
-	flagSchema string
-	flagTable  string
-	flagAction string
-	flagFrom   string
-	flagTo     string
-	flagLimit  int
+	flagSchema      string
+	flagTable       string
+	flagAction      string
+	flagFrom        string
+	flagTo          string
+	flagLimit       int
+	flagListPK      string
+	flagListKey     string
+	flagPageSize    int
+	flagCursor      string
+	flagListEventID int64
 )
 
 func init() {
@@ -32,10 +38,27 @@ func init() {
 	listCmd.Flags().StringVar(&flagFrom, "from", "", "From timestamp: 2026-05-21 08:00:00")
 	listCmd.Flags().StringVar(&flagTo, "to", "", "To timestamp: 2026-05-21 09:00:00")
 	listCmd.Flags().IntVar(&flagLimit, "limit", 50, "Max events to show (0 = unlimited)")
+
+	listCmd.Flags().StringVar(&flagListPK, "pk", "", "Exact single-column recorded PK value (before or after)")
+	listCmd.Flags().StringVar(&flagListKey, "key", "", "Complete typed composite/single key JSON (before or after)")
+	listCmd.Flags().IntVar(&flagPageSize, "page-size", 0, "Paged summaries: 1–200 events; fetch full row with --event-id")
+	listCmd.Flags().StringVar(&flagCursor, "cursor", "", "Continue paged summaries with the previous Next cursor")
+	listCmd.Flags().Int64Var(&flagListEventID, "event-id", 0, "Read one event ID in the selected source")
 	rootCmd.AddCommand(listCmd)
 }
 
 func runList(cmd *cobra.Command, args []string) error {
+	if flagLimit < 0 || flagPageSize < 0 || flagPageSize > store.MaxPageSize || flagListEventID < 0 {
+		return fmt.Errorf("invalid limit/page size/event ID")
+	}
+	if flagPageSize > 0 || flagCursor != "" {
+		if flagListEventID > 0 || cmd.Flags().Changed("limit") {
+			return fmt.Errorf("paged summaries use --page-size/--cursor; use --event-id separately for detail")
+		}
+	}
+	if flagListEventID > 0 && (flagListPK != "" || flagListKey != "" || flagSchema != "" || flagTable != "" || flagAction != "" || flagFrom != "" || flagTo != "" || cmd.Flags().Changed("limit")) {
+		return fmt.Errorf("event detail uses --event-id and --source-id; omit range/key/page filters")
+	}
 	st, err := store.New(getIndex())
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
@@ -43,10 +66,12 @@ func runList(cmd *cobra.Command, args []string) error {
 	defer st.Close()
 
 	f := store.Filter{
-		Schema: flagSchema,
-		Table:  flagTable,
-		Action: strings.ToUpper(flagAction),
-		Limit:  flagLimit,
+		SourceID: flagSourceID,
+		Schema:   flagSchema,
+		Table:    flagTable,
+		Action:   strings.ToUpper(flagAction),
+		Limit:    flagLimit,
+		PK:       flagListPK, Key: flagListKey,
 	}
 	if flagFrom != "" {
 		f.From, err = parseTime(flagFrom)
@@ -61,7 +86,44 @@ func runList(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	events, err := st.QueryEvents(f)
+	if flagListEventID > 0 {
+		detail, err := st.InspectEvent(cmd.Context(), flagListEventID, flagSourceID)
+		if err != nil {
+			return err
+		}
+		e := detail.Event
+		if t := detail.Transaction; t != nil {
+			fmt.Printf("Transaction: %s | status:%s | GTID:%s | rows:%d | ordinal:%d\n", t.ID, t.Status, t.GTID, t.RowCount, e.TransactionOrdinal)
+		}
+
+		for _, key := range []struct{ label, raw string }{{"before", e.BeforeKeyJSON}, {"after", e.AfterKeyJSON}} {
+			value, err := metadata.KeyFilterJSON(key.raw)
+			if err != nil {
+				return err
+			}
+			if value != "" {
+				fmt.Printf("Key %s (use --key): %s\n", key.label, value)
+			}
+		}
+		printEvent(e)
+		return nil
+	}
+	if flagPageSize > 0 || flagCursor != "" {
+		page, err := st.QueryPage(cmd.Context(), f, store.PageRequest{Size: flagPageSize, Cursor: flagCursor})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%d event summaries (high-water id:%d)\n", len(page.Events), page.HighWaterID)
+		for _, e := range page.Events {
+			fmt.Printf("id:%d  %s  %s.%s  source:%s  %s:%d row:%d  key:%s\n", e.ID, e.Action, e.SchemaName, e.TableName, e.SourceID, e.File, e.EventStartPos, e.RowIndex, e.PKValue)
+		}
+		fmt.Printf("Page cursor: %s\n", page.Cursor)
+		if page.NextCursor != "" {
+			fmt.Printf("Next cursor: %s\n", page.NextCursor)
+		}
+		return nil
+	}
+	events, err := st.QueryEventsContext(cmd.Context(), f)
 	if err != nil {
 		return err
 	}
@@ -80,6 +142,9 @@ func runList(cmd *cobra.Command, args []string) error {
 }
 
 func printEvent(e store.Event) {
+	if e.SourceID != "" {
+		fmt.Printf("%sSource: %s | %s:%d row:%d%s\n", dim, e.SourceID, e.File, e.EventStartPos, e.RowIndex, reset)
+	}
 	fmt.Println(separator())
 	fmt.Printf("%s  %s%s%s.%s%s  %s%s%s  %sid:%d%s\n\n",
 		actionBadge(e.Action),
@@ -91,67 +156,62 @@ func printEvent(e store.Event) {
 
 	switch e.Action {
 	case "INSERT":
-		printJSON("after ", e.AfterJSON)
+		printJSON("after ", e.AfterJSON, e.RowEncodingVersion)
 	case "DELETE":
-		printJSON("before", e.BeforeJSON)
+		printJSON("before", e.BeforeJSON, e.RowEncodingVersion)
 	case "UPDATE":
-		printDiff(e.BeforeJSON, e.AfterJSON)
+		if flagListEventID > 0 {
+			printJSON("before", e.BeforeJSON, e.RowEncodingVersion)
+			printJSON("after", e.AfterJSON, e.RowEncodingVersion)
+			fmt.Println("  Changed columns:")
+		}
+		printDiff(e.BeforeJSON, e.AfterJSON, e.RowEncodingVersion)
 	}
 	fmt.Println()
 }
 
-func printJSON(label, raw string) {
+func printJSON(label, raw string, version int) {
 	if raw == "" {
 		return
 	}
-	m := map[string]interface{}{}
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		fmt.Printf("  %s\n", raw)
+	row, err := rowdata.Decode(raw, version)
+	if err != nil {
+		fmt.Printf("  %s image: %v\n", label, err)
 		return
 	}
-	for k, v := range m {
-		fmt.Printf("  %s%-30s%s %s\n", dim, k, reset, formatVal(v))
+	for _, key := range row.Keys() {
+		fmt.Printf("  %s%-30s%s %s\n", dim, key, reset, formatVal(row[key]))
 	}
 }
 
-func printDiff(beforeRaw, afterRaw string) {
-	before := map[string]interface{}{}
-	after := map[string]interface{}{}
-	_ = json.Unmarshal([]byte(beforeRaw), &before)
-	_ = json.Unmarshal([]byte(afterRaw), &after)
-
-	changed := false
-	for k, bv := range before {
-		av := after[k]
-		bStr := fmt.Sprintf("%v", bv)
-		aStr := fmt.Sprintf("%v", av)
-		if bStr != aStr {
-			changed = true
-			fmt.Printf("  %s%-30s%s\n", bold, k, reset)
-			fmt.Printf("    %sbefore%s  %s\n", fgRed, reset, formatVal(bv))
-			fmt.Printf("    %safter%s   %s\n\n", fgGreen, reset, formatVal(av))
-		}
+func printDiff(beforeRaw, afterRaw string, version int) {
+	before, err := rowdata.Decode(beforeRaw, version)
+	if err != nil {
+		fmt.Printf("  before image: %v\n", err)
+		return
 	}
-	if !changed {
+	after, err := rowdata.Decode(afterRaw, version)
+	if err != nil {
+		fmt.Printf("  after image: %v\n", err)
+		return
+	}
+	changes := rowdata.Diff(before, after)
+	for _, change := range changes {
+		fmt.Printf("  %s%-30s%s\n    %sbefore%s  %s\n    %safter%s   %s\n\n", bold, change.Column, reset, fgRed, reset, change.Before, fgGreen, reset, change.After)
+	}
+	if len(changes) == 0 {
 		fmt.Printf("  %s(no changes)%s\n", dim, reset)
 	}
 }
 
-func formatVal(v interface{}) string {
-	if v == nil {
-		return dim + "NULL" + reset
+func formatVal(v rowdata.Value) string {
+	if v.Type == "null" {
+		return dim + v.Display() + reset
 	}
-	switch val := v.(type) {
-	case string:
-		return fgCyan + fmt.Sprintf("%q", val) + reset
-	case float64:
-		if val == float64(int64(val)) {
-			return fgYellow + fmt.Sprintf("%d", int64(val)) + reset
-		}
-		return fgYellow + fmt.Sprintf("%v", val) + reset
-	default:
-		return fmt.Sprintf("%v", val)
+	if v.Type == "text" {
+		return fgCyan + v.Display() + reset
 	}
+	return fgYellow + v.Display() + reset
 }
 
 func parseTime(s string) (time.Time, error) {

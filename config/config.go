@@ -20,6 +20,10 @@ type SQLiteConfig struct {
 }
 
 type Config struct {
+	Scan          ScanConfig        `yaml:"scan,omitempty"`
+	Resources     ResourceConfig    `yaml:"resources,omitempty"`
+	MetadataFile  string            `yaml:"metadata_file,omitempty"`
+	SourceID      string            `yaml:"-"` // Runtime stream selection, excluded from saved configuration.
 	MySQL         MySQLConfig       `yaml:"mysql"`
 	SchemaMapping map[string]string `yaml:"schema_mapping"`
 	SQLite        SQLiteConfig      `yaml:"sqlite"`
@@ -57,6 +61,9 @@ func Load(path string) (*Config, error) {
 
 	if err := yaml.NewDecoder(f).Decode(cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if err := cfg.Normalize(); err != nil {
+		return nil, err
 	}
 	return cfg, nil
 }

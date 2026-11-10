@@ -3,9 +3,10 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strings"
 
-	"github.com/spf13/cobra"
 	"binlog-explorer/config"
+	"github.com/spf13/cobra"
 )
 
 var (
@@ -17,12 +18,13 @@ var rootCmd = &cobra.Command{
 	Use:   "binlog-explorer",
 	Short: "Parse, index, and restore MySQL binlog events",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		flagSourceID = strings.TrimSpace(flagSourceID)
 		var err error
 		cfg, err = config.Load(flagConfig)
 		if err != nil {
 			return fmt.Errorf("load config: %w", err)
 		}
-		return nil
+		return cfg.ApplyResources()
 	},
 }
 
@@ -36,11 +38,13 @@ func Execute() {
 // flagIndex dan flagDSN tetap ada sebagai override dari CLI
 // kalau tidak di-set, pakai nilai dari config.yaml
 var (
-	flagIndex string
-	flagDSN   string
+	flagIndex    string
+	flagDSN      string
+	flagSourceID string
 )
 
 func init() {
+	rootCmd.PersistentFlags().StringVar(&flagSourceID, "source-id", "", "Binlog stream identity (scan default: canonical folder hash; query default: all sources)")
 	rootCmd.PersistentFlags().StringVar(
 		&flagConfig, "config", "config.yaml", "Path to config file",
 	)

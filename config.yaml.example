@@ -1,0 +1,36 @@
+# Salin ke config.yaml lalu sesuaikan koneksi. Jangan commit config lokal.
+mysql:
+  host: 127.0.0.1
+  port: 3306
+  user: binlog_user
+  password: "ganti_password"
+  database: sik_singkil2
+
+schema_mapping:
+  singkil: sik_singkil2
+
+sqlite:
+  path: binlog-v3.db
+
+# Opsional: JSON snapshot historis untuk scan; kosong memakai metadata live.
+metadata_file: ""
+
+scan:
+  # --workers mengoverride nilai ini pada CLI. Efektif tetap 1 untuk
+  # menjaga state transaksi sumber lintas file, termasuk bila diminta >1.
+  workers: 1
+  batch_rows: 500
+  # 1–64 MiB. Satu binary event tidak dipecah dan dapat melebihi batch.
+  batch_bytes_mb: 4
+
+resources:
+  # Target soft memory Go dalam MiB, minimal 16. Bukan batas keras RSS.
+  # Tidak mencakup seluruh memori OS/SQLite, build/test, atau container MySQL.
+  max_memory_mb: 96
+  # CPU untuk runtime Go (GOMAXPROCS), bukan worker scan lintas file.
+  max_procs: 1
+  gc_percent: 30
+
+# Nilai 0/field yang tidak ditulis memakai default di atas.
+# Resources diterapkan saat startup CLI/TUI dan mengoverride env Go terkait.
+# Jalankan ulang aplikasi setelah mengubahnya. Build/test memakai env terpisah.

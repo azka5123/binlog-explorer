@@ -1,8 +1,7 @@
 package tui
 
 import (
-	"database/sql"
-	"encoding/json"
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -15,12 +14,16 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 
 	"binlog-explorer/config"
+	"binlog-explorer/executor"
+	"binlog-explorer/operations"
+	"binlog-explorer/sqlgen"
 	"binlog-explorer/store"
 )
 
 // ── Messages ──────────────────────────────────────────────────────────────────
 
 type recoverProgressMsg string
+
 // skipEntry menyimpan detail event yang diskip untuk ditulis ke log file.
 type skipEntry struct {
 	eventID int64
@@ -55,18 +58,19 @@ const (
 type recoverField int
 
 const (
-	recoverFieldFrom         recoverField = iota // 0
-	recoverFieldTo                               // 1
-	recoverFieldSchema                           // 2
-	recoverFieldOutput                           // 3
-	recoverFieldCount_inputs                     // 4
+	recoverFieldFrom   recoverField = iota // 0
+	recoverFieldTo                         // 1
+	recoverFieldSchema                     // 2
+	recoverFieldOutput                     // 3
+	recoverFieldSource
+	recoverFieldCount_inputs // 4
 )
 
 const (
 	recoverFieldExecute  recoverField = iota + recoverFieldCount_inputs // 4
-	recoverFieldSaveFile                                                 // 5
-	recoverFieldBack                                                     // 6
-	recoverFieldCount                                                    // 7
+	recoverFieldSaveFile                                                // 5
+	recoverFieldBack                                                    // 6
+	recoverFieldCount                                                   // 7
 )
 
 // ── Model ─────────────────────────────────────────────────────────────────────
@@ -77,10 +81,14 @@ type recoverEntry struct {
 }
 
 type RecoverModel struct {
-	inputs  []textinput.Model
-	focused recoverField
-	phase   recoverPhase
-	vp      viewport.Model
+	allowPartial    bool
+	continueOnError bool
+	cancel          context.CancelFunc
+
+	inputs   []textinput.Model
+	focused  recoverField
+	phase    recoverPhase
+	vp       viewport.Model
 	entries  []recoverEntry
 	ch       <-chan tea.Msg
 	lines    []string
@@ -90,7 +98,7 @@ type RecoverModel struct {
 	skipLog  []skipEntry
 	skipFile string // path file log yang ditulis
 	err      error
-	cfg     *config.Config
+	cfg      *config.Config
 }
 
 func NewRecoverModel(cfg *config.Config) RecoverModel {
@@ -101,12 +109,16 @@ func NewRecoverModel(cfg *config.Config) RecoverModel {
 		{"2006-01-02 15:04:05  (optional)"},
 		{"(optional, filter schema)"},
 		{"recovery.sql  (optional output file)"},
+		{"Source ID (all if empty)"},
 	}
 	inputs := make([]textinput.Model, int(recoverFieldCount_inputs))
 	for i, d := range defs {
 		ti := textinput.New()
 		ti.Placeholder = d.placeholder
 		ti.Width = 40
+		if i == int(recoverFieldSource) {
+			ti.SetValue(cfg.SourceID)
+		}
 		if i == 0 {
 			ti.Focus()
 		}
@@ -124,6 +136,19 @@ func NewRecoverModel(cfg *config.Config) RecoverModel {
 // ── Update ────────────────────────────────────────────────────────────────────
 
 func (m RecoverModel) Update(msg tea.Msg, app *AppModel) (RecoverModel, tea.Cmd) {
+	if keyMsg, ok := msg.(tea.KeyMsg); ok && (m.phase == recoverPhaseFilter || m.phase == recoverPhasePreview) {
+		if keyMsg.Type == tea.KeyCtrlP {
+			m.allowPartial = !m.allowPartial
+			m.entries = nil
+			m.phase = recoverPhaseFilter
+			return m, nil
+		}
+		if keyMsg.Type == tea.KeyCtrlN {
+			m.continueOnError = !m.continueOnError
+			return m, nil
+		}
+	}
+
 	switch m.phase {
 	case recoverPhaseFilter:
 		return m.updateFilter(msg, app)
@@ -217,7 +242,10 @@ func (m RecoverModel) updateRunning(msg tea.Msg, app *AppModel) (RecoverModel, t
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		if key.Matches(msg, DefaultKeyMap.Quit) {
-			return m, tea.Quit
+			if m.cancel != nil {
+				m.cancel()
+			}
+			return m, nil
 		}
 	case recoverProgressMsg:
 		m.lines = append(m.lines, string(msg))
@@ -315,21 +343,32 @@ func (m RecoverModel) fetchEntries() ([]recoverEntry, error) {
 	defer st.Close()
 
 	f := store.Filter{
-		Schema: m.inputs[recoverFieldSchema].Value(),
-		From:   from,
-		To:     to,
-		Limit:  0,
+		SourceID: strings.TrimSpace(m.inputs[recoverFieldSource].Value()),
+		Schema:   m.inputs[recoverFieldSchema].Value(),
+		From:     from,
+		To:       to,
+		Limit:    0,
 	}
-	events, err := st.QueryEvents(f)
+	events, err := st.QueryOperationEvents(f, false)
 	if err != nil {
 		return nil, err
 	}
 
+	tracked := trackedSelection(len(events), func(i int) store.Event { return events[i] })
+	if tracked {
+		_, err := operations.Prepare(st, len(events), func(i int) store.Event { return events[i] }, executor.Options{Mapping: m.cfg.SchemaMapping, AllowPartialTransactions: m.allowPartial})
+		if err != nil {
+			return nil, err
+		}
+	}
 	entries := make([]recoverEntry, 0, len(events))
 	for _, e := range events {
 		s, err := recoverGenerateSQL(e, m.cfg.SchemaMapping)
+		if tracked {
+			s, err = sqlgen.RecoverStrict(e, m.cfg.SchemaMapping)
+		}
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("generate SQL for event %d: %w", e.ID, err)
 		}
 		entries = append(entries, recoverEntry{event: e, sqlStr: s})
 	}
@@ -337,6 +376,7 @@ func (m RecoverModel) fetchEntries() ([]recoverEntry, error) {
 }
 
 func (m RecoverModel) doPreview(executeMode bool) (RecoverModel, tea.Cmd) {
+	m.entries = nil
 	entries, err := m.fetchEntries()
 	if err != nil {
 		m.err = err
@@ -368,6 +408,24 @@ func (m RecoverModel) doPreview(executeMode bool) (RecoverModel, tea.Cmd) {
 			tbl, actions["INSERT"], actions["UPDATE"], actions["DELETE"]))
 	}
 	sb.WriteString("\n")
+
+	if trackedSelection(len(entries), func(i int) store.Event { return entries[i].event }) {
+		opts := executor.Options{Mapping: m.cfg.SchemaMapping, AllowPartialTransactions: m.allowPartial}
+		groups, err := prepareOperation(m.cfg.SQLite.Path, len(entries), func(i int) store.Event { return entries[i].event }, opts)
+		if err != nil {
+			m.err = err
+			return m, nil
+		}
+		if err := operations.WriteSQL(&sb, groups, opts); err != nil {
+			m.err = err
+			return m, nil
+		}
+	} else {
+		sb.WriteString("  Legacy preview: no source transaction membership. Execute requires rescan.\n")
+		for _, entry := range entries {
+			sb.WriteString(fmt.Sprintf("  -- event:%d %s:%d row:%d\n  %s;\n\n", entry.event.ID, entry.event.File, entry.event.EventStartPos, entry.event.RowIndex, entry.sqlStr))
+		}
+	}
 	if executeMode {
 		sb.WriteString(styleWarning.Render("  Press x to execute directly to DB") + "\n")
 	}
@@ -386,101 +444,30 @@ func (m RecoverModel) doPreview(executeMode bool) (RecoverModel, tea.Cmd) {
 }
 
 func (m RecoverModel) runExecute() (RecoverModel, tea.Cmd) {
-	if len(m.entries) == 0 {
-		m.err = fmt.Errorf("no entries — run preview first")
+	entries := m.entries
+	if len(entries) == 0 {
+		m.err = fmt.Errorf("run preview first")
 		return m, nil
 	}
-
-	ch := make(chan tea.Msg, 256)
+	opts := executor.Options{Mapping: m.cfg.SchemaMapping, AllowPartialTransactions: m.allowPartial, ContinueOnError: m.continueOnError}
+	if _, err := prepareOperation(m.cfg.SQLite.Path, len(entries), func(i int) store.Event { return entries[i].event }, opts); err != nil {
+		m.err = err
+		return m, nil
+	}
+	ch := make(chan tea.Msg, 128)
 	m.ch = ch
-	m.lines = []string{}
 	m.phase = recoverPhaseRunning
-	entries := m.entries
-	cfg := m.cfg
-
+	m.lines = []string{"  Executing source transactions; q/ctrl+c cancels and waits for cleanup."}
+	m.vp.SetContent(strings.Join(m.lines, "\n"))
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	cfg := *m.cfg
 	go func() {
-		db, err := sql.Open("mysql", cfg.MySQL.DSN())
-		if err != nil {
-			ch <- recoverDoneMsg{err: fmt.Errorf("open mysql: %w", err)}
-			close(ch)
-			return
-		}
-		defer db.Close()
-
-		// Setup session supaya kompatibel dengan engine berbeda
-		sessionStmts := []string{
-			"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
-			"SET foreign_key_checks = 0",
-			"SET sql_mode = ''",
-			"SET time_zone = '+00:00'",
-		}
-		for _, stmt := range sessionStmts {
-			if _, serr := db.Exec(stmt); serr != nil {
-				ch <- recoverProgressMsg(fmt.Sprintf("  ⚠ session: %s → %v", stmt, serr))
-			}
-		}
-		defer db.Exec("SET foreign_key_checks = 1")
-
-		// Log schema mapping yang aktif
-		ch <- recoverProgressMsg(fmt.Sprintf("  ℹ Schema mapping:"))
-		if len(cfg.SchemaMapping) == 0 {
-			ch <- recoverProgressMsg("    (none) — schema dari binlog dipakai as-is")
-		}
-		for from, to := range cfg.SchemaMapping {
-			ch <- recoverProgressMsg(fmt.Sprintf("    %s → %s", from, to))
-		}
-		ch <- recoverProgressMsg("")
-
-		ok, skip, fail := 0, 0, 0
-		total := len(entries)
-		var skipLog []skipEntry
-
-		for i, en := range entries {
-			res, execErr := db.Exec(en.sqlStr)
-			if execErr != nil {
-				if isDuplicateErr(execErr) {
-					skip++
-					skipLog = append(skipLog, skipEntry{
-						eventID: en.event.ID,
-						action:  en.event.Action,
-						schema:  en.event.SchemaName,
-						table:   en.event.TableName,
-						reason:  "duplicate",
-						sqlStr:  en.sqlStr,
-					})
-				} else {
-					ch <- recoverProgressMsg(fmt.Sprintf(
-						"  ✗ event %d [%s]: %v", en.event.ID, en.event.Action, execErr))
-					fail++
-				}
-			} else {
-				rows, _ := res.RowsAffected()
-				if rows == 0 {
-					skip++
-					skipLog = append(skipLog, skipEntry{
-						eventID: en.event.ID,
-						action:  en.event.Action,
-						schema:  en.event.SchemaName,
-						table:   en.event.TableName,
-						reason:  "no_rows_affected",
-						sqlStr:  en.sqlStr,
-					})
-				} else {
-					ok++
-				}
-			}
-			if (i+1)%200 == 0 || i+1 == total {
-				pct := float64(i+1) / float64(total) * 100
-				ch <- recoverProgressMsg(fmt.Sprintf(
-					"  Progress: %d/%d (%.0f%%)  ok:%d skip:%d fail:%d",
-					i+1, total, pct, ok, skip, fail))
-			}
-		}
-
-		ch <- recoverDoneMsg{ok: ok, skip: skip, fail: fail, skipLog: skipLog}
-		close(ch)
+		defer close(ch)
+		defer cancel()
+		report, err := executeOperation(ctx, cfg, len(entries), func(i int) store.Event { return entries[i].event }, opts, func(line string) { ch <- recoverProgressMsg(line) })
+		ch <- recoverDoneMsg{ok: report.Applied, fail: report.RolledBack + report.Unknown, err: err}
 	}()
-
 	return m, drainRecoverCh(ch)
 }
 
@@ -494,6 +481,16 @@ func (m RecoverModel) runSaveFile() (RecoverModel, tea.Cmd) {
 		return m, nil
 	}
 
+	var groups []executor.Group
+	opts := executor.Options{Mapping: m.cfg.SchemaMapping, AllowPartialTransactions: m.allowPartial}
+	if trackedSelection(len(m.entries), func(i int) store.Event { return m.entries[i].event }) {
+		var err error
+		groups, err = prepareOperation(m.cfg.SQLite.Path, len(m.entries), func(i int) store.Event { return m.entries[i].event }, opts)
+		if err != nil {
+			m.err = err
+			return m, nil
+		}
+	}
 	f, err := os.Create(outPath)
 	if err != nil {
 		m.err = fmt.Errorf("create file: %w", err)
@@ -501,19 +498,25 @@ func (m RecoverModel) runSaveFile() (RecoverModel, tea.Cmd) {
 	}
 	defer f.Close()
 
-	from := m.inputs[recoverFieldFrom].Value()
-	fmt.Fprintf(f, "-- Recovery SQL\n")
-	fmt.Fprintf(f, "-- Generated : %s\n", time.Now().Format("2006-01-02 15:04:05"))
-	fmt.Fprintf(f, "-- From      : %s\n", from)
-	fmt.Fprintf(f, "-- Events    : %d\n\n", len(m.entries))
-	fmt.Fprintf(f, "SET FOREIGN_KEY_CHECKS=0;\n\n")
-	for _, en := range m.entries {
-		e := en.event
-		fmt.Fprintf(f, "-- [%s] %s | event:%d\n",
-			e.Action, e.Timestamp.Format("2006-01-02 15:04:05"), e.ID)
-		fmt.Fprintf(f, "%s;\n\n", en.sqlStr)
+	if groups != nil {
+		if err := operations.WriteSQL(f, groups, opts); err != nil {
+			m.err = err
+			return m, nil
+		}
+	} else {
+		from := m.inputs[recoverFieldFrom].Value()
+		fmt.Fprintf(f, "-- Recovery SQL\n")
+		fmt.Fprintf(f, "-- Generated : %s\n", time.Now().Format("2006-01-02 15:04:05"))
+		fmt.Fprintf(f, "-- From      : %s\n", from)
+		fmt.Fprintf(f, "-- Events    : %d\n\n", len(m.entries))
+		for _, en := range m.entries {
+			e := en.event
+			fmt.Fprintf(f, "-- [%s] %s | event:%d\n",
+				e.Action, e.Timestamp.Format("2006-01-02 15:04:05"), e.ID)
+			fmt.Fprintf(f, "%s;\n\n", en.sqlStr)
+		}
+
 	}
-	fmt.Fprintf(f, "SET FOREIGN_KEY_CHECKS=1;\n")
 
 	m.phase = recoverPhaseDone
 	m.ok = len(m.entries)
@@ -526,7 +529,6 @@ func (m RecoverModel) runSaveFile() (RecoverModel, tea.Cmd) {
 	m.vp.SetContent(strings.Join(m.lines, "\n"))
 	return m, nil
 }
-
 
 // writeSkipLog menulis detail skipped events ke file log.
 // Return path file yang ditulis, atau string kosong jika gagal.
@@ -585,68 +587,7 @@ func isDuplicateErr(err error) bool {
 // ── SQL generation (forward replay) ──────────────────────────────────────────
 
 func recoverGenerateSQL(e store.Event, mapping map[string]string) (string, error) {
-	resolved := mapping[e.SchemaName]
-	if resolved == "" {
-		resolved = e.SchemaName
-	}
-	schema := fmt.Sprintf("`%s`.`%s`", resolved, e.TableName)
-
-	switch e.Action {
-	case "INSERT":
-		m := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.AfterJSON), &m); err != nil {
-			return "", err
-		}
-		return recoverBuildInsertIgnore(schema, m), nil
-	case "UPDATE":
-		before := map[string]interface{}{}
-		after := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.BeforeJSON), &before); err != nil {
-			return "", err
-		}
-		if err := json.Unmarshal([]byte(e.AfterJSON), &after); err != nil {
-			return "", err
-		}
-		return recoverBuildUpdate(schema, after, before), nil
-	case "DELETE":
-		m := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.BeforeJSON), &m); err != nil {
-			return "", err
-		}
-		return recoverBuildDelete(schema, m), nil
-	default:
-		return "", fmt.Errorf("unknown action: %s", e.Action)
-	}
-}
-
-func recoverBuildInsertIgnore(table string, m map[string]interface{}) string {
-	cols, vals := []string{}, []string{}
-	for k, v := range m {
-		cols = append(cols, fmt.Sprintf("`%s`", k))
-		vals = append(vals, restoreSQLVal(v)) // reuse same val formatter
-	}
-	return fmt.Sprintf("INSERT IGNORE INTO %s (%s) VALUES (%s)", table,
-		strings.Join(cols, ", "), strings.Join(vals, ", "))
-}
-
-func recoverBuildUpdate(table string, after, before map[string]interface{}) string {
-	sets, wheres := []string{}, []string{}
-	for k, av := range after {
-		sets = append(sets, fmt.Sprintf("`%s` = %s", k, restoreSQLVal(av)))
-	}
-	for k, bv := range before {
-		wheres = append(wheres, fmt.Sprintf("`%s` = %s", k, restoreSQLVal(bv)))
-	}
-	return fmt.Sprintf("UPDATE %s SET %s WHERE %s LIMIT 1", table,
-		strings.Join(sets, ", "), strings.Join(wheres, " AND "))
-}
-
-func recoverBuildDelete(table string, m map[string]interface{}) string {
-	wheres := []string{}
-	for k, v := range m {
-		wheres = append(wheres, fmt.Sprintf("`%s` = %s", k, restoreSQLVal(v)))
-	}
-	return fmt.Sprintf("DELETE FROM %s WHERE %s LIMIT 1", table, strings.Join(wheres, " AND "))
+	return sqlgen.Recover(e, mapping)
 }
 
 // ── Size ──────────────────────────────────────────────────────────────────────
@@ -668,6 +609,9 @@ func (m RecoverModel) Render() string {
 	var sb strings.Builder
 	sb.WriteString(styleTitle.Render("  ▶ Recover (Replay)  "))
 	sb.WriteString("\n\n")
+	if m.phase == recoverPhaseFilter || m.phase == recoverPhasePreview {
+		sb.WriteString(fmt.Sprintf("  Partial transactions: %t (ctrl+p)   Continue after rollback: %t (ctrl+n)\n\n", m.allowPartial, m.continueOnError))
+	}
 
 	switch m.phase {
 	case recoverPhaseFilter:
@@ -702,7 +646,7 @@ func (m RecoverModel) Render() string {
 }
 
 func (m RecoverModel) renderForm(sb *strings.Builder) {
-	labels := []string{"From *", "To", "Schema", "Output File"}
+	labels := []string{"From *", "To", "Schema", "Output File", "Source ID"}
 
 	sb.WriteString(styleMuted.Render("  ── Time Range & Options ─────────────────────"))
 	sb.WriteString("\n\n")

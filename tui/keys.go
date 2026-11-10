@@ -3,16 +3,24 @@ package tui
 import "github.com/charmbracelet/bubbles/key"
 
 type KeyMap struct {
-	Up     key.Binding
-	Down   key.Binding
-	Enter  key.Binding
-	Back   key.Binding
-	Quit   key.Binding
-	Tab    key.Binding
-	Help   key.Binding
+	NextPage     key.Binding
+	PreviousPage key.Binding
+	Refresh      key.Binding
+	Restore      key.Binding
+	Up           key.Binding
+	Down         key.Binding
+	Enter        key.Binding
+	Back         key.Binding
+	Quit         key.Binding
+	Tab          key.Binding
+	Help         key.Binding
 }
 
 var DefaultKeyMap = KeyMap{
+	NextPage:     key.NewBinding(key.WithKeys("n", "right"), key.WithHelp("n", "next page")),
+	PreviousPage: key.NewBinding(key.WithKeys("p", "left"), key.WithHelp("p", "previous page")),
+	Refresh:      key.NewBinding(key.WithKeys("home", "f5"), key.WithHelp("home", "refresh")),
+	Restore:      key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "restore preview")),
 	Up: key.NewBinding(
 		key.WithKeys("up", "k"),
 		key.WithHelp("↑/k", "up"),

@@ -1,9 +1,7 @@
 package tui
 
 import (
-	"database/sql"
-	"encoding/hex"
-	"encoding/json"
+	"context"
 	"fmt"
 	"strings"
 
@@ -14,6 +12,9 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 
 	"binlog-explorer/config"
+	"binlog-explorer/executor"
+	"binlog-explorer/operations"
+	"binlog-explorer/sqlgen"
 	"binlog-explorer/store"
 )
 
@@ -42,30 +43,37 @@ const (
 type restoreField int
 
 const (
-	restoreFieldSchema       restoreField = iota // 0
-	restoreFieldTable                            // 1
-	restoreFieldAction                           // 2
-	restoreFieldFrom                             // 3
-	restoreFieldTo                               // 4
-	restoreFieldEventID                          // 5
-	restoreFieldCount_inputs                     // 6
+	restoreFieldSchema  restoreField = iota // 0
+	restoreFieldTable                       // 1
+	restoreFieldAction                      // 2
+	restoreFieldFrom                        // 3
+	restoreFieldTo                          // 4
+	restoreFieldEventID                     // 5
+	restoreFieldSource
+	restoreFieldCount_inputs // 6
 )
 
 const (
 	restoreFieldPreview restoreField = iota + restoreFieldCount_inputs // 6
-	restoreFieldExecute                                                 // 7
-	restoreFieldBack                                                    // 8
-	restoreFieldCount                                                   // 9
+	restoreFieldExecute                                                // 7
+	restoreFieldBack                                                   // 8
+	restoreFieldCount                                                  // 9
 )
 
 // ── Model ─────────────────────────────────────────────────────────────────────
 
 type RestoreModel struct {
+	returnToList    bool
+	allowPartial    bool
+	continueOnError bool
+	cancel          context.CancelFunc
+
 	inputs  []textinput.Model
 	focused restoreField
 	phase   restorePhase
 	vp      viewport.Model
-	sqls    []string
+	lines   []string
+	entries []store.Statement
 	events  []store.Event
 	ch      <-chan tea.Msg
 	ok      int
@@ -75,12 +83,15 @@ type RestoreModel struct {
 }
 
 func NewRestoreModel(cfg *config.Config) RestoreModel {
-	defs := []string{"Schema", "Table", "Action (INSERT|UPDATE|DELETE)", "From", "To", "Event ID (optional)"}
+	defs := []string{"Schema", "Table", "Action (INSERT|UPDATE|DELETE)", "From", "To", "Event ID (optional)", "Source ID (all if empty)"}
 	inputs := make([]textinput.Model, int(restoreFieldCount_inputs))
 	for i, label := range defs {
 		ti := textinput.New()
 		ti.Placeholder = strings.ToLower(label)
 		ti.Width = 30
+		if i == int(restoreFieldSource) {
+			ti.SetValue(cfg.SourceID)
+		}
 		if i == 0 {
 			ti.Focus()
 		}
@@ -98,6 +109,19 @@ func NewRestoreModel(cfg *config.Config) RestoreModel {
 // ── Update ────────────────────────────────────────────────────────────────────
 
 func (m RestoreModel) Update(msg tea.Msg, app *AppModel) (RestoreModel, tea.Cmd) {
+	if keyMsg, ok := msg.(tea.KeyMsg); ok && (m.phase == restorePhaseFilter || m.phase == restorePhasePreview) {
+		if keyMsg.Type == tea.KeyCtrlP {
+			m.allowPartial = !m.allowPartial
+			m.entries = nil
+			m.phase = restorePhaseFilter
+			return m, nil
+		}
+		if keyMsg.Type == tea.KeyCtrlN {
+			m.continueOnError = !m.continueOnError
+			return m, nil
+		}
+	}
+
 	switch m.phase {
 	case restorePhaseFilter:
 		return m.updateFilter(msg, app)
@@ -175,7 +199,13 @@ func (m RestoreModel) updatePreview(msg tea.Msg, app *AppModel) (RestoreModel, t
 		case key.Matches(msg, DefaultKeyMap.Quit):
 			return m, tea.Quit
 		case key.Matches(msg, DefaultKeyMap.Back):
+			if m.returnToList {
+				app.page = pageList
+				return m, nil
+			}
 			m.phase = restorePhaseFilter
+			m.events = nil
+			m.entries = nil
 			return m, nil
 		case msg.String() == "x":
 			return m.doExecute()
@@ -190,14 +220,15 @@ func (m RestoreModel) updateRunning(msg tea.Msg, app *AppModel) (RestoreModel, t
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		if key.Matches(msg, DefaultKeyMap.Quit) {
-			return m, tea.Quit
+			if m.cancel != nil {
+				m.cancel()
+			}
+			return m, nil
 		}
 	case restoreProgressMsg:
-		// append to viewport
-		current := m.vp.AtBottom()
-		_ = current
-		content := m.vp.AtBottom()
-		_ = content
+		m.lines = append(m.lines, string(msg))
+		m.vp.SetContent(strings.Join(m.lines, "\n"))
+		m.vp.GotoBottom()
 		return m, drainRestoreCh(m.ch)
 	case restoreDoneMsg:
 		m.phase = restorePhaseDone
@@ -218,6 +249,10 @@ func (m RestoreModel) updateDone(msg tea.Msg, app *AppModel) (RestoreModel, tea.
 		case key.Matches(msg, DefaultKeyMap.Quit):
 			return m, tea.Quit
 		case key.Matches(msg, DefaultKeyMap.Back):
+			if m.returnToList {
+				app.page = pageList
+				return m, nil
+			}
 			m.phase = restorePhaseFilter
 			return m, nil
 		}
@@ -261,9 +296,10 @@ func (m *RestoreModel) restoreFocusPrev() {
 
 func (m RestoreModel) buildFilter() (store.Filter, error) {
 	f := store.Filter{
-		Schema: m.inputs[restoreFieldSchema].Value(),
-		Table:  m.inputs[restoreFieldTable].Value(),
-		Action: strings.ToUpper(m.inputs[restoreFieldAction].Value()),
+		SourceID: strings.TrimSpace(m.inputs[restoreFieldSource].Value()),
+		Schema:   m.inputs[restoreFieldSchema].Value(),
+		Table:    m.inputs[restoreFieldTable].Value(),
+		Action:   strings.ToUpper(m.inputs[restoreFieldAction].Value()),
 	}
 	if v := m.inputs[restoreFieldFrom].Value(); v != "" {
 		t, err := parseTimeTUI(v)
@@ -294,14 +330,12 @@ func (m RestoreModel) fetchEvents() ([]store.Event, error) {
 		var id int64
 		fmt.Sscanf(idStr, "%d", &id)
 		if id > 0 {
-			all, err := st.QueryEvents(store.Filter{Limit: 0})
+			selected, err := st.QueryOperationEvents(store.Filter{EventID: id, SourceID: strings.TrimSpace(m.inputs[restoreFieldSource].Value())}, true)
 			if err != nil {
 				return nil, err
 			}
-			for _, e := range all {
-				if e.ID == id {
-					return []store.Event{e}, nil
-				}
+			if len(selected) > 0 {
+				return selected, nil
 			}
 			return nil, fmt.Errorf("event id %d not found", id)
 		}
@@ -311,10 +345,12 @@ func (m RestoreModel) fetchEvents() ([]store.Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	return st.QueryEvents(f)
+	return st.QueryOperationEvents(f, true)
 }
 
 func (m RestoreModel) doPreview() (RestoreModel, tea.Cmd) {
+	m.events = nil
+	m.entries = nil
 	events, err := m.fetchEvents()
 	if err != nil {
 		m.err = err
@@ -328,7 +364,28 @@ func (m RestoreModel) doPreview() (RestoreModel, tea.Cmd) {
 		return m, nil
 	}
 
-	sqls := []string{}
+	if trackedSelection(len(events), func(i int) store.Event { return events[i] }) {
+		opts := executor.Options{Reverse: true, Mapping: m.cfg.SchemaMapping, AllowPartialTransactions: m.allowPartial}
+		groups, err := prepareOperation(m.cfg.SQLite.Path, len(events), func(i int) store.Event { return events[i] }, opts)
+		if err != nil {
+			m.err = err
+			return m, nil
+		}
+		var sb strings.Builder
+		if err := operations.WriteSQL(&sb, groups, opts); err != nil {
+			m.err = err
+			return m, nil
+		}
+		for _, e := range events {
+			statement, _ := operations.SQL(e, opts)
+			m.entries = append(m.entries, store.Statement{Event: e, SQL: statement})
+		}
+		m.vp.SetContent(sb.String())
+		m.vp.GotoTop()
+		m.phase = restorePhasePreview
+		return m, nil
+	}
+	entries := []store.Statement{}
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("  %d event(s) — preview SQL\n\n", len(events)))
 	for i, e := range events {
@@ -337,12 +394,12 @@ func (m RestoreModel) doPreview() (RestoreModel, tea.Cmd) {
 			sb.WriteString(fmt.Sprintf("  -- [%d] skip event %d: %v\n\n", i+1, e.ID, err))
 			continue
 		}
-		sqls = append(sqls, s)
+		entries = append(entries, store.Statement{Event: e, SQL: s})
 		sb.WriteString(styleMuted.Render(fmt.Sprintf("  -- [%d] event id:%d  %s  %s.%s\n",
 			i+1, e.ID, e.Action, e.SchemaName, e.TableName)))
 		sb.WriteString(styleSuccess.Render("  "+s) + ";\n\n")
 	}
-	m.sqls = sqls
+	m.entries = entries
 	m.vp.SetContent(sb.String())
 	m.vp.GotoTop()
 	m.phase = restorePhasePreview
@@ -350,174 +407,40 @@ func (m RestoreModel) doPreview() (RestoreModel, tea.Cmd) {
 }
 
 func (m RestoreModel) doExecute() (RestoreModel, tea.Cmd) {
-	events := m.events
-	sqls := m.sqls
-	if len(events) == 0 {
-		// no preview yet — fetch first
-		var err error
-		events, err = m.fetchEvents()
-		if err != nil {
-			m.err = err
-			return m, nil
-		}
-		sqls = []string{}
-		for _, e := range events {
-			s, err := restoreGenerateSQL(e, m.cfg.SchemaMapping)
-			if err != nil {
-				continue
-			}
-			sqls = append(sqls, s)
-		}
-		m.events = events
-		m.sqls = sqls
+	if m.phase != restorePhasePreview {
+		return m.doPreview()
 	}
-
-	if len(sqls) == 0 {
-		m.err = fmt.Errorf("no SQL to execute")
+	events := m.events
+	if len(events) == 0 {
+		m.err = fmt.Errorf("no events to execute")
 		return m, nil
 	}
-
+	opts := executor.Options{Reverse: true, Mapping: m.cfg.SchemaMapping, AllowPartialTransactions: m.allowPartial, ContinueOnError: m.continueOnError}
+	if _, err := prepareOperation(m.cfg.SQLite.Path, len(events), func(i int) store.Event { return events[i] }, opts); err != nil {
+		m.err = err
+		return m, nil
+	}
 	ch := make(chan tea.Msg, 128)
 	m.ch = ch
 	m.phase = restorePhaseRunning
-	lines := []string{fmt.Sprintf("  Executing %d statements...\n", len(sqls))}
-	m.vp.SetContent(strings.Join(lines, "\n"))
-	m.vp.GotoTop()
-
+	m.lines = []string{"  Executing source transactions; q/ctrl+c cancels and waits for cleanup."}
+	m.vp.SetContent(strings.Join(m.lines, "\n"))
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	cfg := *m.cfg
 	go func() {
-		db, err := sql.Open("mysql", m.cfg.MySQL.DSN())
-		if err != nil {
-			ch <- restoreDoneMsg{err: fmt.Errorf("open mysql: %w", err)}
-			close(ch)
-			return
-		}
-		defer db.Close()
-
-		ok, fail := 0, 0
-		for i, s := range sqls {
-			if _, err := db.Exec(s); err != nil {
-				ch <- restoreProgressMsg(fmt.Sprintf("  ✗ [%d] %v", i+1, err))
-				fail++
-			} else {
-				ch <- restoreProgressMsg(fmt.Sprintf("  ✓ [%d] OK", i+1))
-				ok++
-			}
-		}
-		ch <- restoreDoneMsg{ok: ok, fail: fail}
-		close(ch)
+		defer close(ch)
+		defer cancel()
+		report, err := executeOperation(ctx, cfg, len(events), func(i int) store.Event { return events[i] }, opts, func(line string) { ch <- restoreProgressMsg(line) })
+		ch <- restoreDoneMsg{ok: report.Applied, fail: report.RolledBack + report.Unknown, err: err}
 	}()
-
 	return m, drainRestoreCh(ch)
 }
 
 // ── SQL generators (revert = inverse of the event) ────────────────────────────
 
 func restoreGenerateSQL(e store.Event, mapping map[string]string) (string, error) {
-	resolvedSchema := e.SchemaName
-	if mapped, ok := mapping[e.SchemaName]; ok && mapped != "" {
-		resolvedSchema = mapped
-	}
-	schema := fmt.Sprintf("`%s`.`%s`", resolvedSchema, e.TableName)
-	switch e.Action {
-	case "DELETE":
-		m := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.BeforeJSON), &m); err != nil {
-			return "", err
-		}
-		return restoreBuildInsert(schema, m), nil
-	case "INSERT":
-		m := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.AfterJSON), &m); err != nil {
-			return "", err
-		}
-		return restoreBuildDelete(schema, m), nil
-	case "UPDATE":
-		before := map[string]interface{}{}
-		after := map[string]interface{}{}
-		if err := json.Unmarshal([]byte(e.BeforeJSON), &before); err != nil {
-			return "", err
-		}
-		if err := json.Unmarshal([]byte(e.AfterJSON), &after); err != nil {
-			return "", err
-		}
-		return restoreBuildUpdate(schema, before, after), nil
-	default:
-		return "", fmt.Errorf("unknown action: %s", e.Action)
-	}
-}
-
-func restoreBuildInsert(table string, m map[string]interface{}) string {
-	cols, vals := []string{}, []string{}
-	for k, v := range m {
-		cols = append(cols, fmt.Sprintf("`%s`", k))
-		vals = append(vals, restoreSQLVal(v))
-	}
-	return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", table,
-		strings.Join(cols, ", "), strings.Join(vals, ", "))
-}
-
-func restoreBuildDelete(table string, m map[string]interface{}) string {
-	wheres := []string{}
-	for k, v := range m {
-		wheres = append(wheres, fmt.Sprintf("`%s` = %s", k, restoreSQLVal(v)))
-	}
-	return fmt.Sprintf("DELETE FROM %s WHERE %s LIMIT 1", table, strings.Join(wheres, " AND "))
-}
-
-func restoreBuildUpdate(table string, before, after map[string]interface{}) string {
-	sets, wheres := []string{}, []string{}
-	for k, bv := range before {
-		sets = append(sets, fmt.Sprintf("`%s` = %s", k, restoreSQLVal(bv)))
-		wheres = append(wheres, fmt.Sprintf("`%s` = %s", k, restoreSQLVal(after[k])))
-	}
-	return fmt.Sprintf("UPDATE %s SET %s WHERE %s LIMIT 1", table,
-		strings.Join(sets, ", "), strings.Join(wheres, " AND "))
-}
-
-func restoreSQLVal(v interface{}) string {
-	if v == nil {
-		return "NULL"
-	}
-	switch val := v.(type) {
-	case float64:
-		if val == float64(int64(val)) {
-			return fmt.Sprintf("%d", int64(val))
-		}
-		return fmt.Sprintf("%v", val)
-	case bool:
-		if val {
-			return "1"
-		}
-		return "0"
-	default:
-		s := fmt.Sprintf("%v", val)
-		if isBinaryString(s) {
-			// Encode sebagai hex literal supaya MySQL bisa parse binary/encrypted data
-			return fmt.Sprintf("x'%s'", hex.EncodeToString([]byte(s)))
-		}
-		// Escape karakter berbahaya untuk SQL string biasa
-		s = strings.ReplaceAll(s, "\\", "\\\\")
-		s = strings.ReplaceAll(s, "'", "\\'")
-		s = strings.ReplaceAll(s, "\x00", "\\0")
-		s = strings.ReplaceAll(s, "\n", "\\n")
-		s = strings.ReplaceAll(s, "\r", "\\r")
-		s = strings.ReplaceAll(s, "\x1a", "\\Z")
-		return fmt.Sprintf("'%s'", s)
-	}
-}
-
-// isBinaryString returns true jika string mengandung byte non-printable
-// (di luar range ASCII printable 0x20-0x7E), kecuali tab dan newline biasa.
-func isBinaryString(s string) bool {
-	for _, b := range []byte(s) {
-		if b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
-			return true
-		}
-		if b > 0x7E {
-			return true
-		}
-	}
-	return false
+	return sqlgen.Restore(e, mapping)
 }
 
 // ── Size ──────────────────────────────────────────────────────────────────────
@@ -539,12 +462,15 @@ func (m RestoreModel) Render() string {
 	var sb strings.Builder
 	sb.WriteString(styleTitle.Render("  ↩ Restore (Undo)  "))
 	sb.WriteString("\n\n")
+	if m.phase == restorePhaseFilter || m.phase == restorePhasePreview {
+		sb.WriteString(fmt.Sprintf("  Partial transactions: %t (ctrl+p)   Continue after rollback: %t (ctrl+n)\n\n", m.allowPartial, m.continueOnError))
+	}
 
 	switch m.phase {
 	case restorePhaseFilter:
 		m.renderFilterForm(&sb)
 	case restorePhasePreview:
-		count := fmt.Sprintf("  Preview: %d SQL statement(s)", len(m.sqls))
+		count := fmt.Sprintf("  Preview: %d SQL statement(s)", len(m.entries))
 		sb.WriteString(styleWarning.Render(count))
 		sb.WriteString("\n\n")
 		sb.WriteString(m.vp.View())
@@ -574,7 +500,7 @@ func (m RestoreModel) Render() string {
 }
 
 func (m RestoreModel) renderFilterForm(sb *strings.Builder) {
-	labels := []string{"Schema", "Table", "Action", "From", "To", "Event ID"}
+	labels := []string{"Schema", "Table", "Action", "From", "To", "Event ID", "Source ID"}
 
 	sb.WriteString(styleMuted.Render("  ── Filters ──────────────────────────────────"))
 	sb.WriteString("\n\n")
