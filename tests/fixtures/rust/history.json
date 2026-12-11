@@ -1,0 +1,1 @@
+{"version":1,"entries":[{"source_id":"test","schema":"s","table":"t","from":{"file":"binlog.000001","pos":4},"to":{"file":"binlog.000100","pos":4},"snapshot":{"version":1,"columns":[{"name":"id","data_type":"int","column_type":"int","charset":"","collation":"","nullable":false,"generated":false,"pk_ordinal":1}],"table_map":{"types":"Aw==","meta":[0],"nullable":"AA=="}}}]}

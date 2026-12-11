@@ -1,0 +1,58 @@
+[package]
+name = "binlog-explorer-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "MySQL binlog investigation CLI and native desktop"
+
+[lib]
+name = "binlog_explorer"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:egui_extras"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui_extras = { version = "0.31", optional = true }
+hex = "0.4"
+mysql = { version = "26", default-features = false, features = ["minimal-rust"] }
+mysql_common = { version = "0.35", default-features = false, features = ["binlog"] }
+regex = "1"
+rusqlite = { version = "0.38", features = ["hooks"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[[test]]
+name = "rust_core"
+path = "tests/rust/core.rs"
+
+[[test]]
+name = "rust_mysql"
+path = "tests/rust/mysql.rs"
+
+[[bench]]
+name = "scan_small_files"
+path = "tests/rust/bench.rs"
+harness = false
+
+[profile.bench]
+lto = false
+codegen-units = 16

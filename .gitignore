@@ -4,3 +4,4 @@
 /recovery.sql
 /binlog/
 config.yaml
+/target/

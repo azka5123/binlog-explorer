@@ -24,13 +24,13 @@ scan:
   batch_bytes_mb: 4
 
 resources:
-  # Target soft memory Go dalam MiB, minimal 16. Bukan batas keras RSS.
-  # Tidak mencakup seluruh memori OS/SQLite, build/test, atau container MySQL.
+  # Budget input planning desktop dalam MiB, minimum 16.
+  # Maksimum efektif 64 MiB; bukan batas keras RSS proses.
   max_memory_mb: 96
-  # CPU untuk runtime Go (GOMAXPROCS), bukan worker scan lintas file.
+  # Field kompatibilitas konfigurasi lama; scan Rust tetap serial.
   max_procs: 1
+  # Field kompatibilitas; Rust tidak memiliki GC.
   gc_percent: 30
 
 # Nilai 0/field yang tidak ditulis memakai default di atas.
-# Resources diterapkan saat startup CLI/TUI dan mengoverride env Go terkait.
-# Jalankan ulang aplikasi setelah mengubahnya. Build/test memakai env terpisah.
+# Jalankan ulang aplikasi setelah mengubah konfigurasi.
