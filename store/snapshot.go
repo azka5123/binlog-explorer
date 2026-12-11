@@ -53,7 +53,22 @@ func validateSnapshotEvent(e Event) error {
 	return nil
 }
 
-func persistSnapshot(tx *sql.Tx, e Event) (int64, error) {
+// Cache only persisted identities within one insert batch. Canonical content
+// remains part of the key, so shared pointers never bypass content validation.
+// Both limits bound retained metadata independently of the row batch size.
+const snapshotCacheEntries = 128
+const snapshotCacheBytes = 1024 * 1024
+
+type snapshotIdentity struct {
+	source, schema, table, origin, raw string
+}
+
+type snapshotBatchCache struct {
+	ids   map[snapshotIdentity]int64
+	bytes int
+}
+
+func (c *snapshotBatchCache) persist(tx *sql.Tx, e Event, source string) (int64, error) {
 	if err := validateSnapshotEvent(e); err != nil {
 		return 0, err
 	}
@@ -64,9 +79,12 @@ func persistSnapshot(tx *sql.Tx, e Event) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	var source string
-	if err := tx.QueryRow("SELECT source_id FROM binlog_files WHERE id = ?", e.FileID).Scan(&source); err != nil {
-		return 0, err
+	identity := snapshotIdentity{source, e.SchemaName, e.TableName, e.SnapshotOrigin, raw}
+	if id, ok := c.ids[identity]; ok {
+		if e.SchemaSnapshotID != 0 && e.SchemaSnapshotID != id {
+			return 0, fmt.Errorf("snapshot identity/content conflict")
+		}
+		return id, nil
 	}
 	if _, err := tx.Exec(`INSERT INTO schema_snapshots(source_id,schema_name,table_name,metadata_sha256,origin,metadata_json)
  VALUES (?,?,?,?,?,?) ON CONFLICT(source_id,schema_name,table_name,metadata_sha256,origin) DO NOTHING`, source, e.SchemaName, e.TableName, digest, e.SnapshotOrigin, raw); err != nil {
@@ -79,6 +97,11 @@ func persistSnapshot(tx *sql.Tx, e Event) (int64, error) {
 	}
 	if stored != raw || (e.SchemaSnapshotID != 0 && e.SchemaSnapshotID != id) {
 		return 0, fmt.Errorf("snapshot identity/content conflict")
+	}
+	size := len(source) + len(e.SchemaName) + len(e.TableName) + len(e.SnapshotOrigin) + len(raw)
+	if len(c.ids) < snapshotCacheEntries && size <= snapshotCacheBytes-c.bytes {
+		c.ids[identity] = id
+		c.bytes += size
 	}
 	return id, nil
 }

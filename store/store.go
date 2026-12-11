@@ -115,7 +115,9 @@ func insertEvents(tx *sql.Tx, events []Event) error {
 		return err
 	}
 	defer stmt.Close()
-	files := map[int64]string{}
+	type fileIdentity struct{ name, source string }
+	files := map[int64]fileIdentity{}
+	snapshots := snapshotBatchCache{ids: make(map[snapshotIdentity]int64)}
 	for _, e := range events {
 		if e.FileID <= 0 || e.EventStartPos < 4 || e.RowIndex < 0 || (e.MetadataStatus != "ordered" && e.MetadataStatus != "verified") || (e.RowEncodingVersion != 1 && e.RowEncodingVersion != rowdata.CurrentVersion) {
 			return fmt.Errorf("event %d: missing ordering metadata or unsupported row encoding", e.ID)
@@ -144,15 +146,15 @@ func insertEvents(tx *sql.Tx, events []Event) error {
 		}
 		file, ok := files[e.FileID]
 		if !ok {
-			if err := tx.QueryRow("SELECT file_name FROM binlog_files WHERE id = ?", e.FileID).Scan(&file); err != nil {
+			if err := tx.QueryRow("SELECT file_name, source_id FROM binlog_files WHERE id = ?", e.FileID).Scan(&file.name, &file.source); err != nil {
 				return err
 			}
 			files[e.FileID] = file
 		}
-		if file != e.File {
+		if file.name != e.File {
 			return fmt.Errorf("event %d: file identity does not match metadata", e.ID)
 		}
-		snapshotID, err := persistSnapshot(tx, e)
+		snapshotID, err := snapshots.persist(tx, e, file.source)
 		if err != nil {
 			return err
 		}

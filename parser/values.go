@@ -17,7 +17,7 @@ import (
 // already interpreted as a negative int64. Full table-map metadata takes priority.
 func prepareTableMetadata(table *replication.TableMapEvent, cols []Column) error {
 	if table.ColumnCount != uint64(len(cols)) || len(table.ColumnType) != len(cols) {
-		return fmt.Errorf("binlog and current column metadata differ; historical schema is required")
+		return fmt.Errorf("table %s.%s: binlog and current column metadata differ (binlog columns: %d, type entries: %d, schema columns: %d); historical schema is required", table.Schema, table.Table, table.ColumnCount, len(table.ColumnType), len(cols))
 	}
 	if names := table.ColumnNameString(); len(names) > 0 {
 		if len(names) != len(cols) {

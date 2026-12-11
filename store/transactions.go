@@ -254,6 +254,14 @@ func (w *FileScan) writeTransactions(tx *sql.Tx, cp FileCheckpoint, batch ScanBa
 		}
 	}
 	memberships := map[string]transactions.Transaction{}
+	var membershipStmt *sql.Stmt
+	if len(batch.Events) > 0 {
+		membershipStmt, err = tx.Prepare(`INSERT INTO event_transactions(event_id,transaction_id,ordinal) SELECT id,?,? FROM events WHERE file_id=? AND event_start_pos=? AND row_index=?`)
+		if err != nil {
+			return err
+		}
+		defer membershipStmt.Close()
+	}
 	for _, e := range batch.Events {
 		if e.TransactionID == "" || e.TransactionOrdinal < 0 {
 			return fmt.Errorf("row has no transaction assignment")
@@ -279,7 +287,7 @@ func (w *FileScan) writeTransactions(tx *sql.Tx, cp FileCheckpoint, batch ScanBa
 				return fmt.Errorf("row lies beyond transaction end")
 			}
 		}
-		if _, err := tx.Exec(`INSERT INTO event_transactions(event_id,transaction_id,ordinal) SELECT id,?,? FROM events WHERE file_id=? AND event_start_pos=? AND row_index=?`, e.TransactionID, e.TransactionOrdinal, cp.FileID, e.EventStartPos, e.RowIndex); err != nil {
+		if _, err := membershipStmt.Exec(e.TransactionID, e.TransactionOrdinal, cp.FileID, e.EventStartPos, e.RowIndex); err != nil {
 			return err
 		}
 	}

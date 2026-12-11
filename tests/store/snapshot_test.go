@@ -210,3 +210,132 @@ func TestFailedBatchRollsBackNewSnapshotEventsAndCheckpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotBatchSeparatesContentOriginTableAndSource(t *testing.T) {
+	st := openTestStore(t, filepath.Join(t.TempDir(), "identities.db"))
+	base := snapshotEvent(t)
+	rows := []store.Event{base, base, base, base, base}
+	// Equal content in a different allocation must share the persisted ID.
+	copyOfSnapshot := *base.Snapshot
+	rows[1].Snapshot = &copyOfSnapshot
+	changed := *base.Snapshot
+	changed.Columns = append([]metadata.Column(nil), base.Snapshot.Columns...)
+	changed.Columns[0].ColumnType = "int(11)"
+	rows[2].Snapshot = &changed
+	rows[3].SnapshotOrigin = "binlog"
+	rows[4].TableName = "another_table"
+	for i := range rows {
+		rows[i].RowIndex = int64(i)
+	}
+	if err := st.CommitFile("one", base.File, rows, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CommitFile("two", base.File, []store.Event{base}, false); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := st.QueryEvents(store.Filter{})
+	if err != nil || len(stored) != 6 {
+		t.Fatalf("query: %d rows, %v", len(stored), err)
+	}
+	if stored[0].SchemaSnapshotID != stored[1].SchemaSnapshotID {
+		t.Fatal("identical content did not share snapshot")
+	}
+	seen := map[int64]bool{stored[0].SchemaSnapshotID: true}
+	for _, e := range stored[2:] {
+		if seen[e.SchemaSnapshotID] {
+			t.Fatal("different snapshot identity shared a persisted ID")
+		}
+		seen[e.SchemaSnapshotID] = true
+	}
+	// InsertBatch also accepts files from multiple sources in the same batch.
+	more := []store.Event{stored[0], stored[5]}
+	for i := range more {
+		more[i].EventStartPos += 200
+	}
+	if err := st.InsertBatch(more); err != nil {
+		t.Fatal(err)
+	}
+	for i, source := range []string{"one", "two"} {
+		rows, err := st.QueryEvents(store.Filter{SourceID: source})
+		if err != nil || len(rows) == 0 {
+			t.Fatalf("source query: %v", err)
+		}
+		if rows[len(rows)-1].SchemaSnapshotID != more[i].SchemaSnapshotID {
+			t.Fatal("snapshot cache crossed source boundaries within a batch")
+		}
+	}
+}
+
+func TestRepeatedSnapshotStillValidatesEveryRowAndID(t *testing.T) {
+	for _, kind := range []string{"key", "row", "snapshot-id"} {
+		t.Run(kind, func(t *testing.T) {
+			st := openTestStore(t, filepath.Join(t.TempDir(), "validation.db"))
+			good := snapshotEvent(t)
+			bad := good
+			bad.RowIndex = 1
+			switch kind {
+			case "key":
+				bad.AfterKeyJSON = "[]"
+			case "row":
+				bad.AfterJSON, _ = rowdata.Encode(rowdata.Row{"wrong_column": {Type: "integer", Value: "11"}})
+			case "snapshot-id":
+				bad.SchemaSnapshotID = 999999
+			}
+			if err := st.CommitFile("source", good.File, []store.Event{good, bad}, false); err == nil {
+				t.Fatal("invalid second row sharing a snapshot was accepted")
+			}
+			rows, err := st.QueryEvents(store.Filter{})
+			if err != nil || len(rows) != 0 {
+				t.Fatalf("failed batch published rows: %d, %v", len(rows), err)
+			}
+			// A failed batch must leave no cached ID that could poison a retry.
+			if err := st.CommitFile("source", good.File, []store.Event{good}, false); err != nil {
+				t.Fatal(err)
+			}
+			rows, err = st.QueryEvents(store.Filter{})
+			if err != nil || len(rows) != 1 || rows[0].SchemaSnapshotID <= 0 {
+				t.Fatalf("retry failed: %d, %v", len(rows), err)
+			}
+		})
+	}
+}
+
+func TestSnapshotIsRecheckedBetweenBatches(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "recheck.db")
+	st := openTestStore(t, path)
+	e := snapshotEvent(t)
+	if err := st.CommitFile("source", e.File, []store.Event{e}, false); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.QueryEvents(store.Filter{})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("initial rows: %d, %v", len(rows), err)
+	}
+	next := rows[0]
+	next.RowIndex++
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("UPDATE schema_snapshots SET metadata_json = metadata_json || ' '"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertBatch([]store.Event{next}); err == nil {
+		t.Fatal("snapshot changed between batches was accepted")
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM events").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("failed batch published an event: %d, %v", count, err)
+	}
+	raw, _, err := e.Snapshot.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE schema_snapshots SET metadata_json = ?", raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertBatch([]store.Event{next}); err != nil {
+		t.Fatalf("retry after repairing snapshot: %v", err)
+	}
+}
